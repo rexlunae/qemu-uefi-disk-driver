@@ -1,0 +1,18 @@
+[package]
+name = "qemu-uefi-disk-driver"
+version = "0.1.0"
+edition = "2024"
+authors = ["<your name>"]
+description = "UEFI driver in Rust (2024) to enumerate and work with QEMU disk images."
+license = "MIT"
+
+[[bin]]
+name = "qemu-uefi-disk-driver"
+path = "src/main.rs"
+
+[dependencies]
+# Updated versions for compatibility with current Rust nightly
+uefi = { version = "0.32.0", default-features = false, features = ["alloc", "logger"] }
+
+[profile.release]
+debug = true
