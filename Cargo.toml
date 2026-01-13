@@ -11,8 +11,9 @@ name = "qemu-uefi-disk-driver"
 path = "src/main.rs"
 
 [dependencies]
-# Updated versions for compatibility with current Rust nightly
-uefi = { version = "0.32.0", default-features = false, features = ["alloc", "logger"] }
+uefi = { version = "0.36", features = ["alloc", "logger", "global_allocator", "panic_handler"] }
+log = "0.4"
+uefi-raw = "0.13"
 
 [profile.release]
 debug = true

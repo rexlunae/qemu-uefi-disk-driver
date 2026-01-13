@@ -1,240 +1,315 @@
 #![no_std]
 #![no_main]
 
-// UEFI driver that enumerates Block I/O devices and performs a small read test
-// on the first Block I/O device discovered.
-//
-// Notes:
-// - This example uses the uefi and uefi-services crates to access UEFI table and Boot Services.
-// - Some API names may vary depending on the uefi crate version. Treat this as a concrete
-//   starting point: you may need to adjust small call sites to match your pinned version.
-
 extern crate alloc;
 
-use core::panic::PanicInfo;
-use uefi::allocator::Allocator;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::ffi::c_void;
 
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+use log::{info, warn};
+use uefi::boot;
 use uefi::prelude::*;
 use uefi::proto::media::block::BlockIO;
-use uefi::table::boot::SearchType;
-use uefi::{print, println, Identify};
+use uefi::proto::media::file::File;
+use uefi::proto::media::file::{Directory, FileAttribute, FileMode, FileType};
+use uefi::proto::media::fs::SimpleFileSystem;
+use uefi::Identify;
+use uefi_raw::protocol::block::{BlockIoMedia, BlockIoProtocol, Lba};
+use uefi_raw::Boolean;
+
+const IMAGES_DIR: &str = "\\EFI\\VirtualPi\\Images";
+const DEFAULT_BLOCK_SIZE: u32 = 512;
+
+#[repr(C)]
+struct ImageDevice {
+    proto: BlockIoProtocol,
+    media: BlockIoMedia,
+    volume_handle: Handle,
+    path: String,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ImageSpec {
+    path: String,
+    size_bytes: u64,
+}
 
 #[entry]
-fn efi_main(image: Handle, st: SystemTable<Boot>) -> Status {
-    // init uefi helpers (allocator + logger for println!)
-    uefi::helpers::init().expect("Failed to initialize uefi helpers");
+fn main() -> Status {
+    uefi::helpers::init().unwrap();
 
-    println!("");
-    println!("=====================================");
-    println!(" UEFI Block Device Analysis Driver  ");
-    println!("      (Rust 2024 Implementation)    ");
-    println!("=====================================");
-    println!("Image handle: {:p}", image.as_ptr());
-    println!("");
+    info!("qemu-uefi-disk-driver: starting");
 
-    let bs = st.boot_services();
+    let mut created = 0usize;
+    let mut next_media_id: u32 = 1;
 
-    // Locate all handles that support the Block I/O protocol
-    match bs.locate_handle_buffer(SearchType::ByProtocol(&BlockIO::GUID)) {
-        Ok(handles_buf) => {
-            let handles = &*handles_buf;
-            println!("Found {} handle(s) with Block I/O protocol", handles.len());
+    let handles = match boot::locate_handle_buffer(boot::SearchType::ByProtocol(&SimpleFileSystem::GUID)) {
+        Ok(h) => h,
+        Err(e) => {
+            warn!("qemu-uefi-disk-driver: locate_handle_buffer(SimpleFileSystem) failed: {:?}", e.status());
+            return Status::SUCCESS;
+        }
+    };
 
-            for (idx, &h) in handles.iter().enumerate() {
-                println!("Handle[{}] = {:p}", idx, h.as_ptr());
-                // Open the BlockIO protocol on this handle
-                match bs.open_protocol_exclusive::<BlockIO>(h) {
-                    Ok(blockio) => {
-                        let media = blockio.media();
+    for handle in handles.iter().copied() {
+        let mut fs = match boot::open_protocol_exclusive::<SimpleFileSystem>(handle) {
+            Ok(fs) => fs,
+            Err(_) => continue,
+        };
+        let mut root = match fs.open_volume() {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
 
-                        println!(" Media: block_size = {}, last_block = {}, media_id = {}",
-                            media.block_size(), media.last_block(), media.media_id());
+        let Ok(mut images_dir) = open_dir_abs(&mut root, IMAGES_DIR) else {
+            continue;
+        };
 
-                        // Perform a simple read test that reads the first sector(s).
-                        // We'll read up to 4096 bytes (adjust to fit device block size).
-                        let block_size = media.block_size() as usize;
-                        let read_size = core::cmp::max(block_size, 4096);
-                        let lba: u64 = 0;
+        let mut found: Vec<ImageSpec> = Vec::new();
+        scan_dir_for_images(&mut images_dir, IMAGES_DIR, 0, 4, &mut found);
 
-                        // Allocate buffer on stack (bounded). If larger buffers needed, use allocator.
-                        // Because we are no_std, keep it small. Use a const buffer size to avoid static mut issues.
-                        const BUF_SIZE: usize = 4096;
-                        let mut buf: [u8; BUF_SIZE] = [0u8; BUF_SIZE];
-
-                        if read_size > BUF_SIZE {
-                            println!(" Read size {} larger than buffer {}, skipping read", read_size, BUF_SIZE);
-                        } else {
-                            let buf_slice = &mut buf[..read_size];
-
-                            // If BlockIO returns Err, catch and print status
-                            match blockio.read_blocks(media.media_id(), lba, buf_slice) {
-                                Ok(()) => {
-                                    println!(" Read OK from LBA 0: first 64 bytes (hex):");
-                                    for (i, byte) in buf_slice.iter().take(64).enumerate() {
-                                        print!("{:02x} ", byte);
-                                        if (i + 1) % 16 == 0 {
-                                            println!("");
-                                        }
-                                    }
-                                    println!("");
-
-                                    // Try to interpret the content
-                                    println!(" Content analysis:");
-                                    
-                                    // Check for FAT filesystem signature
-                                    if buf_slice.len() >= 11 && &buf_slice[3..11] == b"mkfs.fat" {
-                                        println!("  - Detected FAT filesystem (mkfs.fat signature)");
-                                    } else if buf_slice.len() >= 8 && &buf_slice[3..8] == b"MSDOS" {
-                                        println!("  - Detected MS-DOS filesystem");
-                                    }
-                                    
-                                    // Check for ISO 9660 filesystem (CD/DVD)
-                                    // ISO 9660 has CD001 signature at sector 16 (offset 32768), but we only read first sector
-                                    // Look for CD001 anywhere in the first sector or look for other ISO patterns
-                                    let mut found_iso = false;
-                                    for i in 0..buf_slice.len().saturating_sub(5) {
-                                        if &buf_slice[i..i+5] == b"CD001" {
-                                            println!("  - Detected ISO 9660 filesystem signature");
-                                            found_iso = true;
-                                            break;
-                                        }
-                                    }
-                                    
-                                    // Alternative: check for common ISO boot patterns
-                                    if !found_iso && buf_slice.len() >= 32 {
-                                        // Check for common CD/DVD boot sector patterns
-                                        if buf_slice[0] == 0x00 && buf_slice[1] == 0x00 {
-                                            println!("  - Possible CD/DVD image (starts with null bytes)");
-                                        }
-                                    }
-                                    
-                                    // Check for El Torito bootable CD signature
-                                    if buf_slice.len() >= 32 {
-                                        for i in 0..buf_slice.len().saturating_sub(20) {
-                                            if &buf_slice[i..i+7] == b"EL TORITO" {
-                                                println!("  - El Torito bootable CD detected");
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    
-                                    // Check for text content (our test pattern and Linux distributions)
-                                    if let Ok(text) = core::str::from_utf8(&buf_slice[..512.min(buf_slice.len())]) {
-                                        if text.contains("HELLO UEFI") {
-                                            println!("  - Found test pattern: {}", text.trim_end_matches('\0').trim());
-                                        } else if text.contains("QCOW2") {
-                                            println!("  - Found QCOW2 test data: {}", text.trim_end_matches('\0').trim());
-                                        } else if text.contains("UBUNTU") || text.contains("Ubuntu") {
-                                            println!("  - Ubuntu Linux distribution detected");
-                                        } else if text.contains("DEBIAN") || text.contains("Debian") {
-                                            println!("  - Debian Linux distribution detected");
-                                        } else if text.contains("FEDORA") || text.contains("Fedora") {
-                                            println!("  - Fedora Linux distribution detected");
-                                        }
-                                    }
-                                    
-                                    // Check if it's all zeros (empty disk)
-                                    if buf_slice.iter().take(512).all(|&b| b == 0) {
-                                        println!("  - Empty disk (all zeros)");
-                                    }
-
-                                    // For CD/DVD media, try reading the ISO 9660 Primary Volume Descriptor at sector 16
-                                    if media.last_block() > 16 && block_size >= 2048 {
-                                        let mut iso_buf: [u8; BUF_SIZE] = [0u8; BUF_SIZE];
-                                        let iso_slice = &mut iso_buf[..block_size];
-                                        match blockio.read_blocks(media.media_id(), 16, iso_slice) {
-                                            Ok(()) => {
-                                                if iso_slice.len() >= 6 && &iso_slice[1..6] == b"CD001" {
-                                                    println!(" ISO 9660 Primary Volume Descriptor found at sector 16:");
-                                                    if let Ok(volume_id) = core::str::from_utf8(&iso_slice[40..72]) {
-                                                        println!("  - Volume ID: {}", volume_id.trim());
-                                                    }
-                                                    if let Ok(system_id) = core::str::from_utf8(&iso_slice[8..40]) {
-                                                        let sys_id = system_id.trim();
-                                                        if !sys_id.is_empty() {
-                                                            println!("  - System ID: {}", sys_id);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            Err(_) => {} // Ignore errors for sector 16 read
-                                        }
-                                    }
-
-                                    // Test reading from LBA 1 if the disk is large enough
-                                    if media.last_block() > 0 {
-                                        let mut buf2: [u8; BUF_SIZE] = [0u8; BUF_SIZE];
-                                        let buf2_slice = &mut buf2[..block_size];
-                                        match blockio.read_blocks(media.media_id(), 1, buf2_slice) {
-                                            Ok(()) => {
-                                                println!(" Read OK from LBA 1: first 32 bytes (hex):");
-                                                for (i, byte) in buf2_slice.iter().take(32).enumerate() {
-                                                    print!("{:02x} ", byte);
-                                                    if (i + 1) % 16 == 0 {
-                                                        println!("");
-                                                    }
-                                                }
-                                                
-                                                // Check for our test pattern in LBA 1
-                                                if let Ok(text) = core::str::from_utf8(&buf2_slice[..32.min(buf2_slice.len())]) {
-                                                    if text.contains("SECTOR 2") {
-                                                        println!("  - Found LBA 1 test pattern: {}", text.trim_end_matches('\0').trim());
-                                                    }
-                                                }
-                                                println!("");
-                                            }
-                                            Err(e) => {
-                                                println!(" ReadBlocks LBA 1 failed: {:?}", e.status());
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    println!(" ReadBlocks failed: {:?}", e.status());
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        println!(" handle_protocol::<BlockIO> failed: {:?}", e.status());
-                    }
+        for spec in found {
+            match install_image_block_device(handle, &spec, &mut next_media_id) {
+                Ok(new_handle) => {
+                    created += 1;
+                    // Let existing partition/filesystem drivers bind.
+                    let _ = boot::connect_controller(new_handle, None, None, true);
+                    info!("qemu-uefi-disk-driver: installed BlockIO for {}", spec.path);
+                }
+                Err(status) => {
+                    warn!("qemu-uefi-disk-driver: failed to install BlockIO for {}: {:?}", spec.path, status);
                 }
             }
         }
-        Err(e) => {
-            println!("No Block I/O handles found or error enumerating handles: {:?}", e.status());
-        }
     }
 
-    println!("");
-    println!("=== UEFI Driver Analysis Complete ===");
-    let device_count = match bs.locate_handle_buffer(SearchType::ByProtocol(&BlockIO::GUID)) {
-        Ok(ref buf) => buf.len(),
-        Err(_) => 0,
-    };
-    println!("Found {} storage device(s) in the system", device_count);
-    println!("Analysis includes block device enumeration, content detection, and I/O testing.");
-    println!("Press any key in UEFI Shell to continue, or wait for next boot device...");
-    println!("");
-    
-    // Brief pause to let user see the results
-    println!("Waiting 3 seconds before continuing boot sequence...");
-    for i in (1..=3).rev() {
-        println!("Continuing in {}...", i);
-        // Simple busy wait for roughly 1 second (not precise but works for demo)
-        for _ in 0..100_000_000 {
-            core::hint::spin_loop();
-        }
-    }
-    
-    println!("Driver test finished - continuing to next boot device");
+    info!("qemu-uefi-disk-driver: created {} image-backed BlockIO device(s)", created);
     Status::SUCCESS
 }
 
-#[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
-    println!("panic: {:?}", info);
-    loop {}
+fn install_image_block_device(
+    volume_handle: Handle,
+    spec: &ImageSpec,
+    next_media_id: &mut u32,
+) -> core::result::Result<Handle, Status> {
+    if spec.size_bytes < DEFAULT_BLOCK_SIZE as u64 {
+        return Err(Status::INVALID_PARAMETER);
+    }
+
+    let last_block = (spec.size_bytes / DEFAULT_BLOCK_SIZE as u64).saturating_sub(1);
+    let media_id = *next_media_id;
+    *next_media_id = next_media_id.wrapping_add(1).max(1);
+
+    let media = BlockIoMedia {
+        media_id,
+        removable_media: Boolean::FALSE,
+        media_present: Boolean::TRUE,
+        logical_partition: Boolean::FALSE,
+        read_only: Boolean::TRUE,
+        write_caching: Boolean::FALSE,
+        block_size: DEFAULT_BLOCK_SIZE,
+        io_align: 1,
+        last_block,
+        lowest_aligned_lba: 0,
+        logical_blocks_per_physical_block: 1,
+        optimal_transfer_length_granularity: 0,
+    };
+
+    // Allocate a single object that owns both media and protocol.
+    let mut dev = alloc::boxed::Box::new(ImageDevice {
+        proto: BlockIoProtocol {
+            // UEFI protocols typically use 0xMMMMmmmm style revision values.
+            // For Block I/O, revision 2 is commonly 0x00020001.
+            revision: 0x0002_0001,
+            media: core::ptr::null(),
+            reset: block_reset,
+            read_blocks: block_read,
+            write_blocks: block_write,
+            flush_blocks: block_flush,
+        },
+        media,
+        volume_handle,
+        path: spec.path.clone(),
+        size_bytes: spec.size_bytes,
+    });
+
+    dev.proto.media = core::ptr::addr_of!(dev.media);
+
+    let proto_ptr: *mut BlockIoProtocol = core::ptr::addr_of_mut!(dev.proto);
+    let proto_ptr = proto_ptr as *const c_void;
+
+    // Leak the device so firmware can call our protocol callbacks.
+    let _leaked: &'static mut ImageDevice = alloc::boxed::Box::leak(dev);
+
+    let handle = unsafe { boot::install_protocol_interface(None, &BlockIO::GUID, proto_ptr) }
+        .map_err(|e| e.status())?;
+
+    Ok(handle)
+}
+
+unsafe extern "efiapi" fn block_reset(_this: *mut BlockIoProtocol, _extended: Boolean) -> uefi_raw::Status {
+    uefi_raw::Status::SUCCESS
+}
+
+unsafe extern "efiapi" fn block_read(
+    this: *const BlockIoProtocol,
+    media_id: u32,
+    lba: Lba,
+    buffer_size: usize,
+    buffer: *mut c_void,
+) -> uefi_raw::Status {
+    if this.is_null() || buffer.is_null() {
+        return uefi_raw::Status::INVALID_PARAMETER;
+    }
+
+    // SAFETY: ImageDevice::proto is the first field, so the protocol pointer is also the base.
+    let dev = unsafe { &*(this.cast::<ImageDevice>()) };
+
+    if media_id != dev.media.media_id {
+        return uefi_raw::Status::MEDIA_CHANGED;
+    }
+
+    if buffer_size == 0 {
+        return uefi_raw::Status::SUCCESS;
+    }
+
+    let block_size = dev.media.block_size as u64;
+    if (buffer_size as u64) % block_size != 0 {
+        return uefi_raw::Status::BAD_BUFFER_SIZE;
+    }
+
+    let offset = lba.saturating_mul(block_size);
+    if offset >= dev.size_bytes {
+        return uefi_raw::Status::INVALID_PARAMETER;
+    }
+
+    let max = dev.size_bytes.saturating_sub(offset);
+    if (buffer_size as u64) > max {
+        return uefi_raw::Status::INVALID_PARAMETER;
+    }
+
+    let buf = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), buffer_size) };
+    match read_file_at(dev.volume_handle, &dev.path, offset, buf) {
+        Ok(()) => uefi_raw::Status::SUCCESS,
+        Err(_) => uefi_raw::Status::DEVICE_ERROR,
+    }
+}
+
+unsafe extern "efiapi" fn block_write(
+    _this: *mut BlockIoProtocol,
+    _media_id: u32,
+    _lba: Lba,
+    _buffer_size: usize,
+    _buffer: *const c_void,
+) -> uefi_raw::Status {
+    uefi_raw::Status::WRITE_PROTECTED
+}
+
+unsafe extern "efiapi" fn block_flush(_this: *mut BlockIoProtocol) -> uefi_raw::Status {
+    uefi_raw::Status::SUCCESS
+}
+
+fn read_file_at(volume_handle: Handle, abs_path: &str, offset: u64, out: &mut [u8]) -> core::result::Result<(), Status> {
+    let mut fs = boot::open_protocol_exclusive::<SimpleFileSystem>(volume_handle)
+        .map_err(|e| e.status())?;
+    let mut root = fs.open_volume().map_err(|e| e.status())?;
+
+    let path = uefi::CString16::try_from(abs_path).map_err(|_| Status::INVALID_PARAMETER)?;
+    let handle = root
+        .open(path.as_ref(), FileMode::Read, FileAttribute::empty())
+        .map_err(|e| e.status())?;
+
+    let mut file = match handle.into_type().map_err(|e| e.status())? {
+        FileType::Regular(f) => f,
+        _ => return Err(Status::NOT_FOUND),
+    };
+
+    file.set_position(offset).map_err(|e| e.status())?;
+
+    let mut read_total = 0usize;
+    while read_total < out.len() {
+        let n = file.read(&mut out[read_total..]).map_err(|e| e.status())?;
+        if n == 0 {
+            return Err(Status::DEVICE_ERROR);
+        }
+        read_total += n;
+    }
+
+    Ok(())
+}
+
+fn open_dir_abs(root: &mut Directory, abs_path: &str) -> core::result::Result<Directory, Status> {
+    let path = uefi::CString16::try_from(abs_path).map_err(|_| Status::INVALID_PARAMETER)?;
+    let handle = root
+        .open(path.as_ref(), FileMode::Read, FileAttribute::empty())
+        .map_err(|e| e.status())?;
+
+    match handle.into_type().map_err(|e| e.status())? {
+        FileType::Dir(d) => Ok(d),
+        _ => Err(Status::NOT_FOUND),
+    }
+}
+
+fn scan_dir_for_images(dir: &mut Directory, current_path: &str, depth: usize, max_depth: usize, out: &mut Vec<ImageSpec>) {
+    if depth > max_depth {
+        return;
+    }
+
+    if dir.reset_entry_readout().is_err() {
+        return;
+    }
+
+    loop {
+        let entry = match dir.read_entry_boxed() {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+
+        let Some(info) = entry else {
+            break;
+        };
+
+        let name = info.file_name().to_string();
+        if name == "." || name == ".." {
+            continue;
+        }
+
+        if info.is_directory() {
+            if depth == max_depth {
+                continue;
+            }
+            let name16 = match uefi::CString16::try_from(name.as_str()) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let child = match dir.open(name16.as_ref(), FileMode::Read, FileAttribute::empty()) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            let Some(mut child_dir) = child.into_directory() else {
+                continue;
+            };
+            let mut child_path = String::new();
+            child_path.push_str(current_path);
+            child_path.push('\\');
+            child_path.push_str(&name);
+            scan_dir_for_images(&mut child_dir, &child_path, depth + 1, max_depth, out);
+        } else if info.is_regular_file() {
+            let lower = name.to_ascii_lowercase();
+            if !(lower.ends_with(".img") || lower.ends_with(".raw")) {
+                continue;
+            }
+
+            let mut full = String::new();
+            full.push_str(current_path);
+            full.push('\\');
+            full.push_str(&name);
+            out.push(ImageSpec {
+                path: full,
+                size_bytes: info.file_size(),
+            });
+        }
+    }
 }
