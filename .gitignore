@@ -24,6 +24,7 @@ target
 # Added by cargo
 
 /target
+qemu-uefi-disk-driver.efi
 alpine-standard-3.19.0-x86_64.iso
 *.img
 *.qcow2
