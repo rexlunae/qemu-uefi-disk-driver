@@ -74,8 +74,11 @@ fn main() -> Status {
             match install_image_block_device(handle, &spec, &mut next_media_id) {
                 Ok(new_handle) => {
                     created += 1;
-                    // Let existing partition/filesystem drivers bind.
-                    let _ = boot::connect_controller(new_handle, None, None, true);
+                    // NOTE: Intentionally *not* calling ConnectController here.
+                    // Some firmwares will aggressively probe newly-installed Block I/O handles
+                    // (partition scan, filesystem bind) which can surface bugs or trigger
+                    // firmware instability very early. Leave controller connection to the
+                    // platform policy / boot manager.
                     info!("qemu-uefi-disk-driver: installed BlockIO for {}", spec.path);
                 }
                 Err(status) => {
