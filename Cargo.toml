@@ -4,8 +4,7 @@ version = "0.1.0"
 edition = "2024"
 authors = ["<your name>"]
 description = "UEFI driver in Rust (2024) to enumerate and work with QEMU disk images."
-license = "MIT"
-
+license-file = "LICENSE"
 [[bin]]
 name = "qemu-uefi-disk-driver"
 path = "src/main.rs"
